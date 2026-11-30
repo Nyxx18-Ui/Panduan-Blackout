@@ -15,11 +15,12 @@ input[type=range]{flex:1;min-width:120px}
 #stage{position:relative;align-self:start}
 #stage svg{width:100%;display:block}
 #dim{position:absolute;inset:0;background:#000;opacity:0;pointer-events:none}
-#msg{position:absolute;top:8%;left:0;right:0;text-align:center;font-size:22px;font-weight:800;letter-spacing:.06em;color:#fff;
+#msg{position:absolute;top:8%;left:0;right:0;padding:0 12px;text-align:center;font-size:22px;font-weight:800;letter-spacing:.06em;color:#fff;
   text-shadow:0 2px 6px #000;pointer-events:none}
 .panel{font-size:14px}
 .panel h3{margin:10px 0 4px;font:700 15px Georgia,serif}
 .panel ul{margin:0;padding-left:18px} .panel li{padding:2px 4px;border-radius:4px}
+.panel li.out{color:#c22f36}.panel li.in{color:#2f8053}.panel li.mv{color:#a8740a}
 .panel li.on{background:#fff3d6;font-weight:700}
 .out{color:#c22f36}.in{color:#2f8053}.mv{color:#a8740a}
 b.pic{font-weight:600;color:#555}
@@ -39,9 +40,10 @@ b.pic{font-weight:600;color:#555}
   <div id="stage"><div id="svg"></div><div id="dim"></div><div id="msg"></div></div>
   <div class="panel" id="panel"></div>
 </div>
-<script src="denah-data-v5.js"></script>
+<script src="denah-data-v6.js"></script>
 <script>
-// Simulasi dari data denah v5. ?i=<nomor adegan tujuan> memilih pergantian, ?t=<detik> membekukan di detik itu (untuk cek / rekam frame).
+// Simulasi dari data denah v6. ?i=<nomor adegan tujuan> memilih pergantian (r<nomor> = alur run & gun di dalam adegan),
+// ?t=<detik> membekukan di detik itu (untuk cek / rekam frame).
 const W = {L: -72, R: 972}, WY = 250, DUR = 1.6, GAP = 0.45, HOLD = 1.5;
 const ease = t => t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t);
 let n = 0; S.forEach(sc => sc.boNo = sc.bo === false ? 0 : ++n);
@@ -50,45 +52,74 @@ document.getElementById('svg').innerHTML = bg;
 const q = new URLSearchParams(location.search);
 const pick = document.getElementById('pick');
 S.forEach((sc, i) => { if (!i) return; const p = S[i-1];
-  pick.innerHTML += `<option value="${i}">${p.code} → ${sc.code} · ${p.bo === false ? 'tanpa blackout' : 'Blackout ' + p.boNo}</option>`; });
+  pick.innerHTML += `<option value="${i}">${p.code} → ${sc.code} · ${p.bo === false ? 'tanpa blackout' : 'Blackout ' + p.boNo}</option>`;
+  if (sc.inner) pick.innerHTML += `<option value="r${i}">${sc.code} · alur run &amp; gun (dalam adegan)</option>`; });
 pick.value = q.get('i') || 2;   // default: 1.2 → 1.3 (Blackout 2)
 
+// Susun pergantian jadi fase: {label, out:[id], in:[id], mv:{id:[x,y,r]}, wait:detik}
+function plan(v){
+  const run = String(v)[0] === 'r', i = parseInt(String(v).replace('r', '')), prev = S[i-1], sc = S[i];
+  const at = (s, ids) => Object.fromEntries(ids.filter(id => s.items[id]).map(id => [id, s.items[id]]));
+  if (run) return {title: sc.code + ' · run & gun', start: at(sc, sc.end || []), target: sc.items, phases: sc.inner,
+    picOut: sc.pic, picIn: sc.pic, bo: false, tag: 'DALAM ADEGAN', first: `Awal adegan ${sc.code}`, last: `Akhir adegan ${sc.code}`};
+  const start = at(prev, prev.run ? (prev.end || []) : Object.keys(prev.items));
+  const kept = (prev.keep || []).filter(id => start[id] && sc.items[id]);
+  const out = Object.keys(start).filter(id => !kept.includes(id));
+  const inn = sc.run ? [] : Object.keys(sc.items).filter(id => !kept.includes(id));
+  const mv = Object.fromEntries(kept.filter(id => start[id][0] !== sc.items[id][0] || start[id][1] !== sc.items[id][1]).map(id => [id, sc.items[id]]));
+  const phases = prev.seq ? prev.seq : [{label: 'tarik keluar', out}, {label: 'bawa masuk / geser', in: inn, mv}]
+    .filter(f => f.out?.length || f.in?.length || Object.keys(f.mv || {}).length);
+  return {title: `${prev.code} → ${sc.code}`, start, target: sc.items, phases, picOut: prev.pic, picIn: sc.pic,
+    bo: prev.bo !== false, tag: prev.bo === false ? 'TANPA BLACKOUT' : 'BLACKOUT ' + prev.boNo, first: `Akhir adegan ${prev.code}`, last: `Siap adegan ${sc.code}`};
+}
+
 let SIM;
-function build(i){
-  const prev = S[i-1], sc = S[i], kept = {};
-  (prev.keep || []).forEach(id => { if (prev.items[id] && sc.items[id]) kept[id] = prev.items[id]; });
-  const out = Object.keys(prev.items).filter(id => !kept[id]), inn = Object.keys(sc.items).filter(id => !kept[id]);
-  const moved = Object.keys(kept).filter(id => kept[id][0] !== sc.items[id][0] || kept[id][1] !== sc.items[id][1]);
+function build(v){
+  const P = plan(v), pos = {...P.start}, ev = {}, ref = {...P.start}, kinds = {}, ph = [];
+  const add = (id, e) => { (ev[id] ||= []).push(e); (kinds[id] ||= new Set()).add(e.k); ref[id] ||= e.k === 'in' ? e.to : e.from; };
+  const wing = (id, p) => [W[HOME[id]], WY, p[2] || 0];
   // barang sejenis dari wing yang sama bergerak bersamaan
-  const groups = (ids, kind, pic) => { const m = {}; ids.forEach(id => (m[type(id) + HOME[id]] ||= []).push(id));
-    return Object.values(m).map(g => ({ids: g, kind, label: group(g, pic).join(', ') + ` <small>(wing ${HOME[g[0]] === 'L' ? 'kiri' : 'kanan'})</small>`})); };
-  const G = groups(out, 'out', prev.pic); let t = HOLD + .5;
-  G.forEach(g => { g.t = t; t += GAP; });
-  const tIn = (G.length ? t - GAP + DUR : t) + .4, GI = groups(inn, 'in', sc.pic); t = tIn;
-  GI.forEach(g => { g.t = t; t += GAP; });
-  if (moved.length) GI.push({ids: moved, kind: 'mv', t: tIn, label: group(moved, sc.pic).join(', ') + ' <small>(geser)</small>'});
-  const all = [...G, ...GI], end = Math.max(tIn, ...all.map(g => g.t)) + DUR + 1;
-  const els = [...out.map(id => [id, prev.items[id], 'out']), ...Object.keys(kept).map(id => [id, sc.items[id], moved.includes(id) ? 'mv' : 'stay']),
-               ...inn.map(id => [id, sc.items[id], 'in'])].sort((a, b) => order(a[0]) - order(b[0]));
-  document.getElementById('items').innerHTML = els.map(([id, p, k], j) => `<g id="e${j}">${draw(id, p, COL[k])}</g>`).join('');
-  const list = (arr, cls) => arr.length ? `<ul class="${cls}">${arr.map(g => `<li id="g${all.indexOf(g)}">${g.label}</li>`).join('')}</ul>` : '<i>tidak ada</i>';
-  document.getElementById('panel').innerHTML = `<h3>${prev.code} → ${sc.code}</h3>
-    <h3 class="out">1. Tarik keluar</h3>${list(G, 'out')}<h3 class="in">2. Bawa masuk / geser</h3>${list(GI, 'in')}`;
-  SIM = {prev, sc, kept, all, end, tIn, bo: prev.bo !== false,
-       els: els.map(([id, p, k], j) => ({id, p, k, el: document.getElementById('e' + j), g: all.find(g => g.ids.includes(id))}))};
+  const groups = (ids, k, pic) => { const m = {}; ids.forEach(id => (m[type(id) + HOME[id]] ||= []).push(id));
+    return Object.values(m).map(g => ({ids: g, k, label: group(g, pic).join(', ') + ` <small>(wing ${HOME[g[0]] === 'L' ? 'kiri' : 'kanan'})</small>`})); };
+  let t = HOLD + .5;
+  P.phases.forEach(f => {
+    const p = {label: f.label, t, gs: []};
+    if (f.wait) { t += f.wait; p.end = t; ph.push(p); return; }
+    const mvIds = Object.keys(f.mv || {});
+    if (mvIds.length) p.gs.push({ids: mvIds, k: 'mv', t, label: group(mvIds, gpic(P.picIn)).join(', ') + ' <small>(geser)</small>'});
+    let tt = t;
+    [...groups(f.out || [], 'out', P.picOut), ...groups(f.in || [], 'in', P.picIn)].forEach(g => { g.t = tt; tt += GAP; p.gs.push(g); });
+    p.gs.forEach(g => g.ids.forEach(id => {
+      const from = pos[id], to = g.k === 'mv' ? f.mv[id] : g.k === 'in' ? P.target[id] : null;
+      if (g.k === 'out') { add(id, {k: 'out', t: g.t, from, to: wing(id, from)}); delete pos[id]; }
+      else { add(id, {k: g.k, t: g.t, from: g.k === 'in' ? wing(id, to) : from, to}); pos[id] = to; }
+    }));
+    if (!p.gs.length) { ph.push(p); return; }
+    p.end = Math.max(...p.gs.map(g => g.t)) + DUR + .4; t = p.end; ph.push(p);
+  });
+  const end = t + 1, ids = Object.keys(ref).sort((a, b) => order(a) - order(b));
+  const col = id => { const k = kinds[id] || new Set(); return COL[k.has('in') ? 'in' : k.has('mv') ? 'mv' : k.has('out') ? 'out' : 'stay']; };
+  document.getElementById('items').innerHTML = ids.map((id, j) => `<g id="e${j}">${draw(id, ref[id], col(id))}</g>`).join('');
+  let gi = 0;
+  document.getElementById('panel').innerHTML = `<h3>${P.title}</h3>` + ph.map((p, k) =>
+    `<h3 class="${p.gs.some(g => g.k === 'in') ? 'in' : p.gs.length ? 'out' : ''}">${k + 1}. ${p.label}</h3>` +
+    (p.gs.length ? `<ul>${p.gs.map(g => `<li id="g${g.n = gi++}" class="${g.k}">${g.label}</li>`).join('')}</ul>` : '')).join('');
+  SIM = {P, ph, end, els: ids.map((id, j) => ({id, ref: ref[id], ev: ev[id] || [], inStart: !!P.start[id], el: document.getElementById('e' + j)}))};
   scrub.max = end; frame(0);
 }
 function frame(t){
-  SIM.els.forEach(e => { let dx = 0, dy = 0, op = 1; const g = e.g, u = g ? ease((t - g.t) / DUR) : 0;
-    if (e.k === 'out') { dx = (W[HOME[e.id]] - e.p[0]) * u; dy = (WY - e.p[1]) * u; op = 1 - ease((t - g.t - DUR * .6) / (DUR * .4)); }
-    if (e.k === 'in')  { dx = (W[HOME[e.id]] - e.p[0]) * (1 - u); dy = (WY - e.p[1]) * (1 - u); op = ease((t - g.t) / (DUR * .4)); }
-    if (e.k === 'mv')  { const a = SIM.kept[e.id]; dx = (a[0] - e.p[0]) * (1 - u); dy = (a[1] - e.p[1]) * (1 - u); }
-    e.el.setAttribute('transform', `translate(${dx} ${dy})`); e.el.style.opacity = op; });
-  const dark = SIM.bo && t > HOLD && t < SIM.end - .8;
-  document.getElementById('dim').style.opacity = dark ? .35 : 0;
-  document.getElementById('msg').textContent = t <= HOLD ? `Akhir adegan ${SIM.prev.code}` : t >= SIM.end - .8 ? `Siap adegan ${SIM.sc.code}` :
-    (SIM.bo ? `BLACKOUT ${SIM.prev.boNo} · ` : 'TANPA BLACKOUT · ') + (t < SIM.tIn ? 'tarik keluar' : 'bawa masuk');
-  SIM.all.forEach((g, j) => document.getElementById('g' + j).classList.toggle('on', t >= g.t && t <= g.t + DUR));
+  SIM.els.forEach(e => {
+    let x = e.ref[0], y = e.ref[1], r = e.ref[2] || 0, op = e.inStart ? 1 : 0;
+    const last = e.ev.filter(v => v.t <= t).pop();
+    if (last) { const u = ease((t - last.t) / DUR), L = (a, b) => a + (b - a) * u;
+      x = L(last.from[0], last.to[0]); y = L(last.from[1], last.to[1]); r = L(last.from[2] || 0, last.to[2] || 0);
+      op = last.k === 'in' ? ease((t - last.t) / (DUR * .4)) : last.k === 'out' ? 1 - ease((t - last.t - DUR * .6) / (DUR * .4)) : 1; }
+    e.el.setAttribute('transform', `translate(${x - e.ref[0]} ${y - e.ref[1]}) rotate(${r - (e.ref[2] || 0)} ${e.ref[0]} ${e.ref[1]})`);
+    e.el.style.opacity = op; });
+  const cur = SIM.ph.filter(p => p.t <= t).pop();
+  document.getElementById('dim').style.opacity = SIM.P.bo && t > HOLD && t < SIM.end - .8 ? .35 : 0;
+  document.getElementById('msg').textContent = t <= HOLD || !cur ? SIM.P.first : t >= SIM.end - .8 ? SIM.P.last : `${SIM.P.tag} · ${cur.label}`;
+  SIM.ph.forEach(p => p.gs.forEach(g => document.getElementById('g' + g.n).classList.toggle('on', t >= g.t && t <= g.t + DUR)));
   scrub.value = t; clock.textContent = t.toFixed(1) + ' s';
 }
 let raf = null, t0, tStart;
@@ -100,8 +131,8 @@ function play(){ if (raf) { cancelAnimationFrame(raf); raf = null; playBtn.textC
 const playBtn = document.getElementById('play'), scrub = document.getElementById('scrub'), speed = document.getElementById('speed'), clock = document.getElementById('clock');
 playBtn.onclick = play;
 scrub.oninput = () => { if (raf) play(); frame(+scrub.value); };
-pick.onchange = () => { if (raf) play(); build(+pick.value); };
-build(+pick.value);
+pick.onchange = () => { if (raf) play(); build(pick.value); };
+build(pick.value);
 if (q.has('t')) frame(+q.get('t'));
 </script>
 </body>
